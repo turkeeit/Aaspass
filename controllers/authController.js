@@ -7,8 +7,16 @@ exports.setDatabase = (connection) => {
   db = connection;
 };
 
+// ==========================================
+// DATABASE QUERY HELPER
+// ==========================================
+
 const query = (sql, params = []) => {
   return new Promise((resolve, reject) => {
+    if (!db) {
+      return reject(new Error("Database connection is not initialized"));
+    }
+
     db.query(sql, params, (error, results) => {
       if (error) {
         return reject(error);
@@ -124,7 +132,7 @@ exports.googleLogin = async (req, res) => {
     // ==========================================
 
     let users = await query(
-      `SELECT id, google_id, email, name, profile_picture
+      `SELECT id, google_id, email, name, profile_picture, is_active
        FROM nearpop_users
        WHERE google_id = ?`,
       [googleId],
@@ -134,6 +142,14 @@ exports.googleLogin = async (req, res) => {
 
     if (users.length > 0) {
       user = users[0];
+
+      if (Number(user.is_active) !== 1) {
+        return res.status(403).json({
+          success: false,
+          message:
+            "This account is currently deactivated. Please contact support.",
+        });
+      }
 
       await query(
         `UPDATE nearpop_users
@@ -146,8 +162,7 @@ exports.googleLogin = async (req, res) => {
       user.name = name;
       user.profile_picture = profilePicture;
     } else {
-      // Check existing email
-
+      // Check existing email.
       const emailUsers = await query(
         `SELECT id, google_id, email
          FROM nearpop_users
@@ -183,7 +198,7 @@ exports.googleLogin = async (req, res) => {
     }
 
     // ==========================================
-    // GENERATE NEARPOP JWT
+    // GENERATE JWT
     // ==========================================
 
     const token = jwt.sign(
@@ -196,7 +211,7 @@ exports.googleLogin = async (req, res) => {
       },
     );
 
-    console.log("NearPop Google login successful:", email);
+    console.log("POPCHAAT Google login successful:", email);
 
     return res.status(200).json({
       success: true,
@@ -212,7 +227,7 @@ exports.googleLogin = async (req, res) => {
       },
     });
   } catch (error) {
-    console.error("NEARPOP LOGIN SERVER ERROR:", error);
+    console.error("GOOGLE LOGIN SERVER ERROR:", error);
 
     return res.status(500).json({
       success: false,
@@ -227,19 +242,29 @@ exports.googleLogin = async (req, res) => {
 // ==========================================
 
 exports.getCurrentUser = async (req, res) => {
-  console.log("Fetching current user profile for user_id:", req.user.user_id);
   try {
+    const userId = req.user?.user_id;
+
+    if (!userId) {
+      return res.status(401).json({
+        success: false,
+        message: "Unauthorized",
+      });
+    }
+
+    console.log("Fetching current user profile for user_id:", userId);
+
     const users = await query(
       `SELECT id, email, name, profile_picture
        FROM nearpop_users
-       WHERE id = ?`,
-      [req.user.user_id],
+       WHERE id = ? AND is_active = 1`,
+      [userId],
     );
 
     if (users.length === 0) {
       return res.status(404).json({
         success: false,
-        message: "User not found",
+        message: "User not found or account is deactivated",
       });
     }
 
@@ -250,11 +275,148 @@ exports.getCurrentUser = async (req, res) => {
       },
     });
   } catch (error) {
-    console.error("Get profile error:", error);
+    console.error("Get current user error:", error);
 
     return res.status(500).json({
       success: false,
       message: "Unable to fetch profile",
+    });
+  }
+};
+
+// ==========================================
+// ACCOUNT DELETION REQUEST
+// POST /api/auth/delete-account-request
+// ==========================================
+
+exports.requestAccountDeletion = async (req, res) => {
+  try {
+    if (!db) {
+      throw new Error("Database connection is not initialized");
+    }
+
+    // Authenticated user ID comes from verifyToken middleware.
+    const userId = req.user?.user_id;
+
+    if (!userId) {
+      return res.status(401).json({
+        success: false,
+        message: "Unauthorized. Please log in again.",
+      });
+    }
+
+    const reason = String(req.body?.reason || "").trim();
+    const feedback = String(req.body?.feedback || "").trim();
+
+    // ==========================================
+    // VALIDATE INPUT
+    // ==========================================
+
+    if (reason.length > 255) {
+      return res.status(400).json({
+        success: false,
+        message: "Reason cannot exceed 255 characters.",
+      });
+    }
+
+    if (feedback.length > 500) {
+      return res.status(400).json({
+        success: false,
+        message: "Feedback cannot exceed 500 characters.",
+      });
+    }
+
+    // ==========================================
+    // CHECK USER
+    // ==========================================
+
+    const users = await query(
+      `SELECT id, email, name, is_active
+       FROM nearpop_users
+       WHERE id = ?
+       LIMIT 1`,
+      [userId],
+    );
+
+    if (users.length === 0) {
+      return res.status(404).json({
+        success: false,
+        message: "User account not found.",
+      });
+    }
+
+    if (Number(users[0].is_active) !== 1) {
+      return res.status(403).json({
+        success: false,
+        message: "This account is already deactivated.",
+      });
+    }
+
+    // ==========================================
+    // CHECK EXISTING PENDING REQUEST
+    // ==========================================
+
+    const existingRequests = await query(
+      `SELECT id, status, requested_at
+       FROM account_deletion_requests
+       WHERE user_id = ?
+         AND status = 'PENDING'
+       LIMIT 1`,
+      [userId],
+    );
+
+    if (existingRequests.length > 0) {
+      return res.status(409).json({
+        success: false,
+        message: "You already have a pending account deletion request.",
+        data: {
+          request_id: existingRequests[0].id,
+          status: existingRequests[0].status,
+          requested_at: existingRequests[0].requested_at,
+        },
+      });
+    }
+
+    // ==========================================
+    // CREATE DELETION REQUEST
+    // ==========================================
+
+    const result = await query(
+      `INSERT INTO account_deletion_requests
+       (user_id, reason, feedback, status)
+       VALUES (?, ?, ?, 'PENDING')`,
+      [userId, reason || null, feedback || null],
+    );
+
+    console.log("Account deletion request submitted:", {
+      requestId: result.insertId,
+      userId: userId,
+    });
+
+    return res.status(201).json({
+      success: true,
+      message:
+        "Your account deletion request has been submitted successfully. Your account has not been deleted yet.",
+      data: {
+        request_id: result.insertId,
+        status: "PENDING",
+      },
+    });
+  } catch (error) {
+    // A database unique-key conflict can occur if another request
+    // is submitted at the same time for the same user.
+    if (error.code === "ER_DUP_ENTRY") {
+      return res.status(409).json({
+        success: false,
+        message: "You already have a pending account deletion request.",
+      });
+    }
+
+    console.error("Account deletion request error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Unable to submit account deletion request.",
     });
   }
 };

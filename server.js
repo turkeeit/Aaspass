@@ -310,6 +310,12 @@ app.post("/api/auth/google", authController.googleLogin);
 
 app.get("/api/auth/me", verifyToken, authController.getCurrentUser);
 
+app.post(
+  "/api/auth/delete-account-request",
+  verifyToken,
+  authController.requestAccountDeletion,
+);
+
 // ==================================================
 // POP ROUTES
 // ==================================================
