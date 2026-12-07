@@ -1,9 +1,9 @@
 const path = require("path");
 const dotenv = require("dotenv");
 
-// --------------------------------------------------
+// ==================================================
 // LOAD ENVIRONMENT VARIABLES
-// --------------------------------------------------
+// ==================================================
 
 const envPath = path.join(__dirname, ".env");
 
@@ -20,14 +20,9 @@ if (envResult.error) {
   console.log("ENV file loaded successfully.");
 }
 
-console.log(
-  "Firebase credentials ENV:",
-  process.env.GOOGLE_APPLICATION_CREDENTIALS || "NOT CONFIGURED",
-);
-
-// --------------------------------------------------
+// ==================================================
 // IMPORT DEPENDENCIES
-// --------------------------------------------------
+// ==================================================
 
 const express = require("express");
 const cors = require("cors");
@@ -44,6 +39,7 @@ const authController = require("./controllers/authController");
 const nearpopController = require("./controllers/nearpopController");
 const chatController = require("./controllers/chatController");
 const notificationController = require("./controllers/notificationController");
+const userController = require("./controllers/userController");
 
 // Middleware
 const verifyToken = require("./middleware/authMiddleware");
@@ -51,30 +47,42 @@ const verifyToken = require("./middleware/authMiddleware");
 // Notification service
 const notificationService = require("./notificationService");
 
-// --------------------------------------------------
+// ==================================================
 // APP INITIALIZATION
-// --------------------------------------------------
+// ==================================================
 
 const app = express();
 const server = http.createServer(app);
 
-// --------------------------------------------------
+// ==================================================
 // DATABASE INITIALIZATION
-// --------------------------------------------------
+// ==================================================
 
 authController.setDatabase(db);
 nearpopController.setDatabase(db);
 chatController.setDatabase(db);
 notificationController.setDatabase(db);
 notificationService.setDatabase(db);
+userController.setDatabase(db);
 
-// --------------------------------------------------
-// AUTOMATIC POP EXPIRY JOB
-// --------------------------------------------------
+// Database-backed authentication middleware.
+verifyToken.setDatabase(db);
+
+// ==================================================
+// AUTOMATIC POP EXPIRY
+// ==================================================
 
 const POP_EXPIRY_INTERVAL = 30 * 1000;
 
+let expiryJobRunning = false;
+
 function expireOldPops() {
+  if (expiryJobRunning) {
+    return;
+  }
+
+  expiryJobRunning = true;
+
   const sql = `
     UPDATE pops
     SET status = 'EXPIRED'
@@ -83,6 +91,8 @@ function expireOldPops() {
   `;
 
   db.query(sql, [], (error, result) => {
+    expiryJobRunning = false;
+
     if (error) {
       console.error("POP expiry job error:", error);
       return;
@@ -97,14 +107,12 @@ function expireOldPops() {
   });
 }
 
-// --------------------------------------------------
+// ==================================================
 // IMAGE UPLOAD DIRECTORIES
-// --------------------------------------------------
+// ==================================================
 
 const uploadsRootDirectory = path.join(__dirname, "uploads");
-
 const chatUploadDirectory = path.join(uploadsRootDirectory, "chat-images");
-
 const popUploadDirectory = path.join(uploadsRootDirectory, "pop-images");
 
 fs.mkdirSync(chatUploadDirectory, { recursive: true });
@@ -112,9 +120,9 @@ fs.mkdirSync(popUploadDirectory, { recursive: true });
 
 console.log("Upload directories initialized.");
 
-// --------------------------------------------------
+// ==================================================
 // SUPPORTED IMAGE FORMATS
-// --------------------------------------------------
+// ==================================================
 
 const allowedMimeTypes = [
   "image/jpeg",
@@ -139,34 +147,26 @@ const allowedExtensions = [
   ".heif",
 ];
 
-// --------------------------------------------------
+// ==================================================
 // IMAGE FILE FILTER
-// --------------------------------------------------
+// ==================================================
 
 const fileFilter = (req, file, callback) => {
   const mimeType = (file.mimetype || "").toLowerCase();
-
   const extension = path.extname(file.originalname || "").toLowerCase();
 
   console.log("IMAGE UPLOAD REQUEST:", {
     originalname: file.originalname,
     mimetype: file.mimetype,
-    extension: extension,
+    extension,
   });
 
   const validMimeType = allowedMimeTypes.includes(mimeType);
   const validExtension = allowedExtensions.includes(extension);
 
-  // Accept if either the MIME type or extension is recognized.
   if (validMimeType || validExtension) {
     return callback(null, true);
   }
-
-  console.error("REJECTED IMAGE:", {
-    originalname: file.originalname,
-    mimetype: file.mimetype,
-    extension: extension,
-  });
 
   return callback(
     new Error(
@@ -175,9 +175,9 @@ const fileFilter = (req, file, callback) => {
   );
 };
 
-// --------------------------------------------------
+// ==================================================
 // IMAGE FILENAME GENERATOR
-// --------------------------------------------------
+// ==================================================
 
 const createImageFilename = (file) => {
   let extension = path.extname(file.originalname || "").toLowerCase();
@@ -202,9 +202,9 @@ const createImageFilename = (file) => {
   return Date.now() + "-" + crypto.randomBytes(8).toString("hex") + extension;
 };
 
-// --------------------------------------------------
+// ==================================================
 // CHAT IMAGE STORAGE
-// --------------------------------------------------
+// ==================================================
 
 const chatStorage = multer.diskStorage({
   destination: (req, file, callback) => {
@@ -216,9 +216,9 @@ const chatStorage = multer.diskStorage({
   },
 });
 
-// --------------------------------------------------
+// ==================================================
 // POP IMAGE STORAGE
-// --------------------------------------------------
+// ==================================================
 
 const popStorage = multer.diskStorage({
   destination: (req, file, callback) => {
@@ -230,35 +230,31 @@ const popStorage = multer.diskStorage({
   },
 });
 
-// --------------------------------------------------
-// CHAT IMAGE UPLOAD MIDDLEWARE
-// --------------------------------------------------
+// ==================================================
+// UPLOAD MIDDLEWARE
+// ==================================================
 
 const upload = multer({
   storage: chatStorage,
-  fileFilter: fileFilter,
+  fileFilter,
   limits: {
     fileSize: 10 * 1024 * 1024,
     files: 1,
   },
 });
 
-// --------------------------------------------------
-// POP IMAGE UPLOAD MIDDLEWARE
-// --------------------------------------------------
-
 const popUpload = multer({
   storage: popStorage,
-  fileFilter: fileFilter,
+  fileFilter,
   limits: {
     fileSize: 10 * 1024 * 1024,
     files: 3,
   },
 });
 
-// --------------------------------------------------
+// ==================================================
 // SOCKET.IO
-// --------------------------------------------------
+// ==================================================
 
 const io = new Server(server, {
   cors: {
@@ -269,36 +265,55 @@ const io = new Server(server, {
 
 chatController.setSocketServer(io);
 
-// --------------------------------------------------
-// MIDDLEWARE
-// --------------------------------------------------
+// ==================================================
+// GENERAL MIDDLEWARE
+// ==================================================
 
 app.use(cors());
 
-app.use(express.json());
+app.use(express.json({ limit: "2mb" }));
 
 app.use(
   express.urlencoded({
     extended: true,
+    limit: "2mb",
   }),
 );
 
-// Serve uploaded chat and POP images.
+// Serve uploaded images.
 app.use("/uploads", express.static(uploadsRootDirectory));
 
-// --------------------------------------------------
+// ==================================================
+// HEALTH CHECK
+// ==================================================
+
+app.get("/", (req, res) => {
+  res.json({
+    success: true,
+    message: "POPCHAAT API is running.",
+    socket: "enabled",
+    image_upload: "enabled",
+    notifications: "enabled",
+    pop_expiry: "enabled",
+    pop_reporting: "enabled",
+    user_blocking: "enabled",
+    user_reporting: "enabled",
+    pop_expiry_interval: "30 seconds",
+  });
+});
+
+// ==================================================
 // AUTH ROUTES
-// --------------------------------------------------
+// ==================================================
 
 app.post("/api/auth/google", authController.googleLogin);
 
 app.get("/api/auth/me", verifyToken, authController.getCurrentUser);
 
-// --------------------------------------------------
+// ==================================================
 // POP ROUTES
-// --------------------------------------------------
+// ==================================================
 
-// Create POP with maximum 3 optional images.
 app.post(
   "/api/pops",
   verifyToken,
@@ -306,24 +321,19 @@ app.post(
   nearpopController.createPop,
 );
 
-// Nearby POPs.
 app.get("/api/pops/nearby", verifyToken, nearpopController.getNearbyPops);
 
-// My POPs.
 app.get("/api/pops/my", verifyToken, nearpopController.getMyPops);
 
-// POP details.
 app.get("/api/pops/:id", verifyToken, nearpopController.getPopDetails);
 
-// Join POP chat.
 app.post("/api/pops/:id/join", verifyToken, chatController.joinPopChat);
 
-// Close POP.
 app.post("/api/pops/:id/close", verifyToken, nearpopController.closePop);
 
-// --------------------------------------------------
+// ==================================================
 // CHAT ROUTES
-// --------------------------------------------------
+// ==================================================
 
 app.get("/api/chats", verifyToken, chatController.getMyChats);
 
@@ -335,7 +345,6 @@ app.post(
   chatController.sendChatMessage,
 );
 
-// Upload an image to a chat.
 app.post(
   "/api/chats/:id/images",
   verifyToken,
@@ -343,9 +352,34 @@ app.post(
   chatController.sendChatImage,
 );
 
-// --------------------------------------------------
+// ==================================================
+// REPORT POP ROUTE
+// ==================================================
+
+app.post("/api/chats/report-pop", verifyToken, chatController.reportPop);
+
+// ==================================================
+// USER BLOCKING ROUTES
+// ==================================================
+
+// Get blocked users.
+app.get("/api/users/blocked", verifyToken, userController.getBlockedUsers);
+
+// Block user.
+app.post("/api/users/:id/block", verifyToken, userController.blockUser);
+
+// Unblock user.
+app.delete("/api/users/:id/block", verifyToken, userController.unblockUser);
+
+// ==================================================
+// REPORT USER ROUTE
+// ==================================================
+
+app.post("/api/users/:id/report", verifyToken, userController.reportUser);
+
+// ==================================================
 // NOTIFICATION ROUTES
-// --------------------------------------------------
+// ==================================================
 
 app.post(
   "/api/notifications/register-token",
@@ -359,59 +393,15 @@ app.post(
   notificationController.removeToken,
 );
 
-// --------------------------------------------------
+// ==================================================
 // PROFILE ROUTE
-// --------------------------------------------------
+// ==================================================
 
 app.get("/api/users/profile", verifyToken, nearpopController.getProfile);
 
-// --------------------------------------------------
-// HEALTH CHECK
-// --------------------------------------------------
-
-app.get("/", (req, res) => {
-  res.json({
-    success: true,
-    message: "POPCHAAT API is running.",
-
-    socket: "enabled",
-    image_upload: "enabled",
-    notifications: "enabled",
-    pop_expiry: "enabled",
-
-    pop_expiry_interval: "30 seconds",
-
-    image_upload_configuration: {
-      chat_images: {
-        directory: "uploads/chat-images",
-        field_name: "image",
-        maximum_files: 1,
-        maximum_size: "10 MB",
-      },
-
-      pop_images: {
-        directory: "uploads/pop-images",
-        field_name: "images",
-        maximum_files: 3,
-        maximum_size: "10 MB per image",
-      },
-    },
-
-    supported_image_formats: [
-      "JPG",
-      "JPEG",
-      "PNG",
-      "WEBP",
-      "GIF",
-      "HEIC",
-      "HEIF",
-    ],
-  });
-});
-
-// --------------------------------------------------
+// ==================================================
 // 404 HANDLER
-// --------------------------------------------------
+// ==================================================
 
 app.use((req, res) => {
   res.status(404).json({
@@ -420,23 +410,22 @@ app.use((req, res) => {
   });
 });
 
-// --------------------------------------------------
-// ERROR HANDLER
-// --------------------------------------------------
+// ==================================================
+// GLOBAL ERROR HANDLER
+// ==================================================
 
 app.use(async (error, req, res, next) => {
   console.error("Server error:", error);
 
-  // Remove uploaded files if upload or later middleware fails.
   const filesToDelete = [];
 
-  if (req.file && req.file.path) {
+  if (req.file?.path) {
     filesToDelete.push(req.file.path);
   }
 
   if (Array.isArray(req.files)) {
     req.files.forEach((file) => {
-      if (file && file.path) {
+      if (file?.path) {
         filesToDelete.push(file.path);
       }
     });
@@ -454,7 +443,6 @@ app.use(async (error, req, res, next) => {
     }),
   );
 
-  // Multer errors.
   if (error instanceof multer.MulterError) {
     let message = error.message;
 
@@ -468,11 +456,10 @@ app.use(async (error, req, res, next) => {
 
     return res.status(400).json({
       success: false,
-      message: message,
+      message,
     });
   }
 
-  // Unsupported image format.
   if (error.message && error.message.startsWith("Unsupported image")) {
     return res.status(400).json({
       success: false,
@@ -486,15 +473,17 @@ app.use(async (error, req, res, next) => {
   });
 });
 
-// --------------------------------------------------
+// ==================================================
 // START SERVER
-// --------------------------------------------------
+// ==================================================
 
 const PORT = process.env.PORT || 6000;
 
 server.listen(PORT, "0.0.0.0", () => {
+  console.log("======================================");
   console.log("POPCHAAT API running on port " + PORT);
   console.log("Socket.IO server running.");
+  console.log("======================================");
 
   console.log("Chat image uploads enabled.");
   console.log("Chat image directory:", chatUploadDirectory);
@@ -508,11 +497,14 @@ server.listen(PORT, "0.0.0.0", () => {
   console.log("Supported image formats:", allowedExtensions.join(", "));
 
   console.log("Notification routes enabled.");
+  console.log("POP reporting route enabled.");
+  console.log("User blocking routes enabled.");
+  console.log("User reporting route enabled.");
 
-  // Expire existing POPs immediately.
+  // Run once immediately.
   expireOldPops();
 
-  // Check for expired POPs every 30 seconds.
+  // Run every 30 seconds.
   setInterval(expireOldPops, POP_EXPIRY_INTERVAL);
 
   console.log("Automatic POP expiry job enabled.");

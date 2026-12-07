@@ -1,5 +1,4 @@
 const fs = require("fs");
-const path = require("path");
 
 let db;
 
@@ -13,6 +12,10 @@ exports.setDatabase = (connection) => {
 
 const query = (sql, params = []) => {
   return new Promise((resolve, reject) => {
+    if (!db) {
+      return reject(new Error("Database has not been initialized."));
+    }
+
     db.query(sql, params, (error, results) => {
       if (error) return reject(error);
       resolve(results);
@@ -33,6 +36,29 @@ const isValidCoordinates = (latitude, longitude) => {
     longitude >= -180 &&
     longitude <= 180
   );
+};
+
+// --------------------------------------------------
+// BLOCK CHECK
+// --------------------------------------------------
+
+// A blocks B:
+// A must not see B's POPs.
+//
+// This is intentionally one-directional for POP visibility.
+// B can still see A's POPs.
+
+const isBlockedByCurrentUser = async (userId, targetUserId) => {
+  const rows = await query(
+    `SELECT id
+     FROM user_blocks
+     WHERE blocker_id = ?
+       AND blocked_id = ?
+     LIMIT 1`,
+    [userId, targetUserId],
+  );
+
+  return rows.length > 0;
 };
 
 // --------------------------------------------------
@@ -442,6 +468,11 @@ exports.getNearbyPops = async (req, res) => {
       )
     `;
 
+    // --------------------------------------------------
+    // COUNT POPS WITHIN RADIUS
+    // Excludes users blocked by the current user.
+    // --------------------------------------------------
+
     const countWithinRadius = async (radius) => {
       const countResult = await query(
         `SELECT COUNT(*) AS total
@@ -451,8 +482,16 @@ exports.getNearbyPops = async (req, res) => {
          WHERE p.status = 'ACTIVE'
            AND p.expires_at > NOW()
            AND p.user_id != ?
+
+           AND NOT EXISTS (
+             SELECT 1
+             FROM user_blocks ub
+             WHERE ub.blocker_id = ?
+               AND ub.blocked_id = p.user_id
+           )
+
            AND ${distanceSql} <= ?`,
-        [userId, latitude, longitude, latitude, radius],
+        [userId, userId, latitude, longitude, latitude, radius],
       );
 
       return Number(countResult[0]?.total || 0);
@@ -499,8 +538,15 @@ exports.getNearbyPops = async (req, res) => {
            ON u.id = p.user_id
          WHERE p.status = 'ACTIVE'
            AND p.expires_at > NOW()
-           AND p.user_id != ?`,
-        [userId],
+           AND p.user_id != ?
+
+           AND NOT EXISTS (
+             SELECT 1
+             FROM user_blocks ub
+             WHERE ub.blocker_id = ?
+               AND ub.blocked_id = p.user_id
+           )`,
+        [userId, userId],
       );
 
       availableCount = Number(countResult[0]?.total || 0);
@@ -561,9 +607,22 @@ exports.getNearbyPops = async (req, res) => {
       WHERE p.status = 'ACTIVE'
         AND p.expires_at > NOW()
         AND p.user_id != ?
+
+        AND NOT EXISTS (
+          SELECT 1
+          FROM user_blocks ub
+          WHERE ub.blocker_id = ?
+            AND ub.blocked_id = p.user_id
+        )
     `;
 
-    const params = [latitude, longitude, latitude, userId, userId];
+    // Parameter order:
+    // 1-3: distance calculation
+    // 4: user_joined
+    // 5: exclude own POPs
+    // 6: block filter
+
+    const params = [latitude, longitude, latitude, userId, userId, userId];
 
     if (!showAll) {
       sql += ` AND ${distanceSql} <= ?`;
@@ -744,6 +803,8 @@ exports.getMyPops = async (req, res) => {
 
 // --------------------------------------------------
 // GET POP DETAILS
+// GET /api/pops/:id
+// A user cannot view details of a POP owner they blocked.
 // --------------------------------------------------
 
 exports.getPopDetails = async (req, res) => {
@@ -776,8 +837,16 @@ exports.getPopDetails = async (req, res) => {
        FROM pops p
        INNER JOIN nearpop_users u ON u.id = p.user_id
        WHERE p.id = ?
+
+         AND NOT EXISTS (
+           SELECT 1
+           FROM user_blocks ub
+           WHERE ub.blocker_id = ?
+             AND ub.blocked_id = p.user_id
+         )
+
        LIMIT 1`,
-      [popId],
+      [popId, userId],
     );
 
     if (!rows.length) {
